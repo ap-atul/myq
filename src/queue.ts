@@ -24,7 +24,6 @@ export class Queue {
 
   constructor(name: string) {
     // todo: connect redis
-    console.log("hi");
     this._name = name;
     this.client = getClient();
     this.bclient = getClient();
@@ -53,9 +52,11 @@ export class Queue {
     if (!this.cb) return;
 
     // wait for job
-    const jobId = await this.bclient.brpoplpush(
+    const jobId = await this.bclient.blmove(
       this._getKey("waiting"),
       this._getKey("running"),
+      "RIGHT",
+      "LEFT",
       0,
     );
 
@@ -88,5 +89,6 @@ export class Queue {
 
   public async disconnect() {
     this.client.disconnect();
+    this.bclient.disconnect();
   }
 }

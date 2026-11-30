@@ -5,9 +5,9 @@
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
-    "dev": "tsc && npm run start",
-    "build": "tsc",
-    "start": "node dist/index.js"
+    "dev": "tsc && node dist/index.js",
+    "worker": "tsc && node dist/worker.js",
+    "build": "tsc"
   },
   "dependencies": {
     "esbuild": "^0.28.2",
