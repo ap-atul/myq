@@ -25,3 +25,9 @@ the way it works
 - currently job.daa is deleted if cb returns true.
 
 this is how easy it is to build a job queue. though there are other improvements needed to make it somewhat a job-queue. we will need to managed, stalled jobs, failed retries, and connection lost handling.
+
+### features
+
+1. add new job, add new worker
+2. handle failure for jobs and retries todo: with backoff
+3. todo: stalled job re-queue
