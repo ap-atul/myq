@@ -1,0 +1,38 @@
+import { createHash } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import type Redis from "ioredis";
+
+const sha1 = (content: string) => {
+  const hash = createHash("sha1");
+  hash.update(content);
+  return hash.digest("hex");
+};
+
+export type Scripts = {
+  shas: Record<string, string>;
+  scripts: Record<string, string>;
+};
+
+export const loadScripts = async (client: Redis): Promise<Scripts> => {
+  const shas = {} as Record<string, string>;
+  const scripts = {} as Record<string, string>;
+
+  const files = await readdir(__dirname, { encoding: "utf-8" });
+  for (const file of files) {
+    if (file.endsWith(".lua")) {
+      const name = file.slice(0, -4);
+      const content = await readFile(join(__dirname, file), "utf-8");
+
+      scripts[name] = content;
+      shas[name] = sha1(content);
+    }
+  }
+
+  await Promise.all(
+    Object.values(scripts).map((lua) => client.script("LOAD", lua)),
+  );
+
+  console.log("myq: all scripts are loaded");
+  return { shas, scripts };
+};

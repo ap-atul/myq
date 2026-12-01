@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "tsc && node dist/index.js",
     "worker": "tsc && node dist/worker.js",
-    "build": "tsc"
+    "build": "tsc && cp ./src/core/*.lua ./dist/core/",
+    "benchmark": "tsc && node benchmark/run.js"
   },
   "dependencies": {
     "esbuild": "^0.28.2",
@@ -16,6 +17,7 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "bee-queue": "^2.0.0",
+    "bullmq": "^6.7.10",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },

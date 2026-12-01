@@ -3,8 +3,8 @@ export class Job {
   public data: any;
   public attempts = 0;
 
-  constructor(data: any) {
-    this.id = crypto.randomUUID();
+  constructor(id: string, data: any) {
+    this.id = id;
     this.data = data;
   }
 }

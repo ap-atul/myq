@@ -2,8 +2,11 @@ import type { Redis } from "ioredis";
 import { Job } from "./job";
 import { getClient } from "./redis";
 import { exec } from "child_process";
+import { loadScripts, type Scripts } from "./core";
 
 type JobCallback = (job: Job) => boolean | Promise<boolean>;
+// [id, json data, failed attempts] as read from redis
+type RawJob = [string, string, string];
 type QueueOptions = {
   retryCount: number; // no of times a job can be retried
 };
@@ -28,6 +31,9 @@ export class Queue {
 
   private options: QueueOptions;
 
+  // shas + sources of the lua scripts, resolved once SCRIPT LOAD finishes
+  private scripts: Promise<Scripts>;
+
   constructor(name: string) {
     // todo: connect redis
     this._name = name;
@@ -36,99 +42,128 @@ export class Queue {
     this.options = {
       retryCount: 3,
     };
+
+    this.scripts = loadScripts(this.client);
+    // avoid an unhandled rejection if redis is down at startup; push() will surface it
+    this.scripts.catch(() => {});
+    this.client.on("error", (err) => console.log("REDIS-ERROR: ", err));
   }
 
   private _getKey(key: string) {
     return `${this.PREFIX}:${this._name}:${key}`;
   }
 
+  // run a loaded script by its sha; if redis lost its script cache
+  // (restart, SCRIPT FLUSH) fall back to EVAL, which also re-caches it
+  private async _runScript(
+    name: string,
+    keys: string[],
+    args: (string | number)[],
+  ) {
+    const { shas, scripts } = await this.scripts;
+    const sha = shas[name];
+    if (!sha) throw new Error(`myq: unknown script ${name}`);
+    try {
+      return await this.client.evalsha(sha, keys.length, ...keys, ...args);
+    } catch (e) {
+      if (!(e instanceof Error) || !e.message.startsWith("NOSCRIPT")) throw e;
+      const lua = scripts[name];
+      if (!sha || !lua) throw new Error(`myq: unknown script ${name}`);
+      return this.client.eval(lua, keys.length, ...keys, ...args);
+    }
+  }
+
   public async push(data: any) {
-    const job = new Job(data);
-    await this.client
-      .multi()
-      .set(this._getKey(job.id), JSON.stringify(job))
-      .lpush(this._getKey("waiting"), job.id)
-      .exec();
+    const id = (await this._runScript(
+      "addJob",
+      [this._getKey("jobid"), this._getKey("jobs"), this._getKey("waiting")],
+      [JSON.stringify(data)],
+    )) as string;
+
+    const job = new Job(id, data);
     return job;
   }
 
   public async getJobById(id: string) {
-    return this.client.get(this._getKey(id));
+    return this.client.hget(this._getKey("jobs"), id);
   }
 
-  private async _readJob() {
-    if (!this.cb) return;
-
-    // wait for job
-    const jobId = await this.bclient.blmove(
+  // blocking path: only used when the waiting list is empty
+  private async _waitForJob(): Promise<RawJob | null> {
+    const id = await this.bclient.blmove(
       this._getKey("waiting"),
       this._getKey("running"),
       "RIGHT",
       "LEFT",
       0,
     );
+    if (!id) return null;
 
-    if (!jobId) return;
+    const [data, attempts] = await Promise.all([
+      this.client.hget(this._getKey("jobs"), id),
+      this.client.hget(this._getKey("attempts"), id),
+    ]);
+    return [id, data ?? "", attempts ?? "0"];
+  }
 
-    // read job data
-    const job = await this.getJobById(jobId);
-    if (!job) {
-      console.log("error: job data missing for id", jobId);
-      return;
+  // runs one job, records the result and returns the next waiting job (if any)
+  // in the same round trip
+  private async _runJob(
+    cb: JobCallback,
+    [id, data, attempts]: RawJob,
+  ): Promise<RawJob | null> {
+    let success = false;
+    if (!data) {
+      console.log("error: job data missing for id", id);
+    } else {
+      const job = new Job(id, JSON.parse(data));
+      job.attempts = Number(attempts);
+      try {
+        success = await cb(job);
+      } catch (e) {
+        console.log("error: job failed", e);
+      }
     }
 
-    // do work
-    let success: boolean;
-    const parsed = JSON.parse(job) as Job;
-    try {
-      success = await this.cb(parsed);
-    } catch (e) {
-      console.log("error: job failed", e);
-      success = false;
+    return (await this._runScript(
+      "completeJob",
+      [
+        this._getKey("running"),
+        this._getKey("waiting"),
+        this._getKey("success"),
+        this._getKey("failed"),
+        this._getKey("jobs"),
+        this._getKey("attempts"),
+      ],
+      [id, success ? "1" : "0", this.options.retryCount],
+    )) as RawJob | null;
+  }
+
+  private async _loop() {
+    let next: RawJob | null = null;
+    while (this.cb) {
+      try {
+        const current = next ?? (await this._waitForJob());
+        next = null;
+        if (current && this.cb) next = await this._runJob(this.cb, current);
+      } catch (e) {
+        if (!this.cb) return; // disconnected while waiting
+        console.log("error: worker loop", e);
+        next = null;
+        await new Promise((r) => setTimeout(r, 1000)); // simple backoff
+      }
     }
-
-    const runningList = this._getKey("running");
-    const waitingList = this._getKey("waiting");
-    const successList = this._getKey("success");
-    const failedList = this._getKey("failed");
-
-    // when work is done, push job into success or failed list
-    if (success) {
-      await this.client
-        .multi()
-        .lrem(runningList, 1, jobId)
-        .lpush(successList, jobId)
-        .del(this._getKey(jobId)) // delete job data
-        .exec();
-      return;
-    }
-
-    parsed.attempts = (parsed.attempts ?? 0) + 1;
-    const canRetry = parsed.attempts <= this.options.retryCount;
-
-    // for failed case
-    await this.client
-      .multi()
-      .set(this._getKey(jobId), JSON.stringify(parsed))
-      .lrem(runningList, 1, jobId)
-      .lpush(canRetry ? waitingList : failedList, jobId)
-      .exec();
   }
 
   public async process(fn: JobCallback) {
+    const running = !!this.cb;
     this.cb = fn;
-    this._readJob()
-      .then(() => {
-        setImmediate(this.process.bind(this), fn);
-      })
-      .catch((e) => {
-        console.log("error: worker loop", e);
-        setTimeout(() => this.process.bind(fn), 1000); // simple backoff
-      });
+    if (!running) this._loop();
   }
 
   public async disconnect() {
-    this.client.disconnect();
-    this.bclient.disconnect();
+    this.cb = null; // stop the worker loop
+    await this.client.quit();
+    await this.bclient.quit();
   }
 }
