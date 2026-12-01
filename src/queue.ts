@@ -1,8 +1,7 @@
 import type { Redis } from "ioredis";
+import { loadScripts, type Scripts } from "./core";
 import { Job } from "./job";
 import { getClient } from "./redis";
-import { exec } from "child_process";
-import { loadScripts, type Scripts } from "./core";
 
 type JobCallback = (job: Job) => boolean | Promise<boolean>;
 // [id, json data, failed attempts] as read from redis
@@ -155,10 +154,20 @@ export class Queue {
     }
   }
 
-  public async process(fn: JobCallback) {
-    const running = !!this.cb;
+  // concurrency = how many jobs run at the same time. each slot is its own
+  // worker loop; they share bclient, so while the queue is idle their blmoves
+  // queue up on it and get served one by one as jobs arrive
+  public async process(fn: JobCallback, concurrency = 1) {
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new Error(
+        `myq: concurrency must be a positive integer, got ${concurrency}`,
+      );
+    }
+    if (this.cb)
+      throw new Error("myq: process() already called for this queue");
+
     this.cb = fn;
-    if (!running) this._loop();
+    for (let i = 0; i < concurrency; i++) this._loop();
   }
 
   public async disconnect() {
