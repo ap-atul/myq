@@ -29,5 +29,6 @@ this is how easy it is to build a job queue. though there are other improvements
 ### features
 
 1. add new job, add new worker
-2. handle failure for jobs and retries todo: with backoff
-3. todo: stalled job re-queue
+2. handles retries (todo: with exponential backoff)
+3. handles stalled job re-queue
+4. todo: delayed job

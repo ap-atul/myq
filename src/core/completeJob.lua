@@ -5,6 +5,8 @@ completeJob:
  - success: moves it to the success list and deletes its data
  - failure: bumps its attempt count, then re-queues it to waiting, or moves
    it to failed once retries are used up
+ - if the job is no longer in running, the stalled check already took it back
+   from this worker (it was too slow to heartbeat), so it is left alone
  - then takes the next waiting job (non-blocking), so a busy worker needs one
    round trip per job instead of blmove + hget + multi
 
@@ -15,6 +17,7 @@ keys:
  4. failed: list of failed jobs
  5. jobs: hashset of job id -> job data
  6. attempts: hashset of job id -> failed attempt count
+ 7. stalling: set of job ids on notice for the stalled job check
 
 arguments:
  1. job id
@@ -27,9 +30,12 @@ returns:
 ]]
 
 local id = ARGV[1]
-redis.call("lrem", KEYS[1], 1, id)
+local removed = redis.call("lrem", KEYS[1], 1, id)
+redis.call("srem", KEYS[7], id)
 
-if ARGV[2] == "1" then
+if removed == 0 then
+  -- recovered as stalled, someone else owns it now
+elseif ARGV[2] == "1" then
   redis.call("lpush", KEYS[3], id)
   redis.call("hdel", KEYS[5], id)
   redis.call("hdel", KEYS[6], id)

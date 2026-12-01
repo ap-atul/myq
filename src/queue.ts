@@ -8,6 +8,9 @@ type JobCallback = (job: Job) => boolean | Promise<boolean>;
 type RawJob = [string, string, string];
 type QueueOptions = {
   retryCount: number; // no of times a job can be retried
+  // how often (ms) to look for jobs whose worker died; a stalled job is
+  // recovered within 1-2 intervals. 0 turns stalled job recovery off
+  stallInterval: number;
 };
 
 // the main queue class holding jobs, and overall options
@@ -33,13 +36,21 @@ export class Queue {
   // shas + sources of the lua scripts, resolved once SCRIPT LOAD finishes
   private scripts: Promise<Scripts>;
 
-  constructor(name: string) {
+  // ids of jobs this process is working on right now, sent in each heartbeat
+  private active = new Set<string>();
+
+  // heartbeat + stalled check timers, only started by process()
+  private timers: ReturnType<typeof setInterval>[] = [];
+
+  constructor(name: string, options: Partial<QueueOptions> = {}) {
     // todo: connect redis
     this._name = name;
     this.client = getClient();
     this.bclient = getClient();
     this.options = {
       retryCount: 3,
+      stallInterval: 5000,
+      ...options,
     };
 
     this.scripts = loadScripts(this.client);
@@ -111,6 +122,20 @@ export class Queue {
     cb: JobCallback,
     [id, data, attempts]: RawJob,
   ): Promise<RawJob | null> {
+    this.active.add(id);
+    try {
+      return await this._doJob(cb, id, data, attempts);
+    } finally {
+      this.active.delete(id);
+    }
+  }
+
+  private async _doJob(
+    cb: JobCallback,
+    id: string,
+    data: string,
+    attempts: string,
+  ): Promise<RawJob | null> {
     let success = false;
     if (!data) {
       console.log("error: job data missing for id", id);
@@ -133,9 +158,49 @@ export class Queue {
         this._getKey("failed"),
         this._getKey("jobs"),
         this._getKey("attempts"),
+        this._getKey("stalling"),
       ],
       [id, success ? "1" : "0", this.options.retryCount],
     )) as RawJob | null;
+  }
+
+  // tell the stalled check that our active jobs are still alive
+  private async _heartbeat() {
+    if (!this.active.size) return;
+    await this.client.srem(this._getKey("stalling"), ...this.active);
+  }
+
+  // recover jobs whose worker died; only one worker runs it per interval
+  private async _checkStalled() {
+    const recovered = (await this._runScript(
+      "checkStalled",
+      [
+        this._getKey("running"),
+        this._getKey("waiting"),
+        this._getKey("failed"),
+        this._getKey("stalling"),
+        this._getKey("attempts"),
+        this._getKey("stallCheck"),
+      ],
+      [this.options.stallInterval, this.options.retryCount],
+    )) as number;
+    if (recovered > 0)
+      console.log(`myq: recovered ${recovered} stalled job(s)`);
+  }
+
+  private _startStallTimers() {
+    const interval = this.options.stallInterval;
+    if (interval <= 0) return;
+
+    const run = (fn: () => Promise<void>, name: string) => () =>
+      fn.call(this).catch((e) => console.log(`error: ${name}`, e));
+    const heartbeat = run(this._heartbeat, "heartbeat");
+    const check = run(this._checkStalled, "stalled check");
+
+    // heartbeat twice per interval so every live job is claimed between checks
+    this.timers.push(setInterval(heartbeat, interval / 2));
+    this.timers.push(setInterval(check, interval));
+    check(); // pick up jobs left behind by a crashed worker right away
   }
 
   private async _loop() {
@@ -167,12 +232,15 @@ export class Queue {
       throw new Error("myq: process() already called for this queue");
 
     this.cb = fn;
+    this._startStallTimers();
     for (let i = 0; i < concurrency; i++) this._loop();
   }
 
   public async disconnect() {
     this.cb = null; // stop the worker loop
+    this.timers.forEach(clearInterval);
+    this.timers = [];
     await this.client.quit();
-    await this.bclient.quit();
+    this.bclient.disconnect();
   }
 }
