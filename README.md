@@ -12,6 +12,14 @@ this project is meant to learn how job-queues like bullmq, bee-queue works under
 2. start worker `npm run worker`
 3. goto 1.
 
+### tests
+
+needs redis running on localhost:6379. each test uses its own queue name and deletes its keys afterwards.
+
+```sh
+npm test
+```
+
 ### working
 
 the queue class is responsible for putting jobs in queues and waiting on new jobs. a worker is just a callback which can be added with `process` function.
@@ -29,6 +37,8 @@ this is how easy it is to build a job queue. though there are other improvements
 ### features
 
 1. add new job, add new worker
-2. handles retries (todo: with exponential backoff)
+2. handles retries with exponential backoff (`backoff` option, base ms; doubles each attempt)
 3. handles stalled job re-queue
-4. todo: delayed job
+4. delayed jobs: `queue.push(data, { delay: 5000 })`. delayed jobs and retries wait in a `delayed` sorted set (score = time they may run, from redis' clock) and a timer moves due ones into `waiting` every `delayedInterval` ms
+5. graceful shutdown: `queue.disconnect()` stops taking new jobs and waits for running ones to finish; jobs taken but not started go back to `waiting`
+6. keeps finished jobs bounded: `removeCompletedJobs` (default 1000) and `removeFailedJobs` (default 5000) are how many of the newest jobs to keep in the `success` / `failed` lists; older ones are trimmed off, and trimmed failed jobs lose their data + attempt count too. `0` keeps none: `new Queue("mail", { removeCompletedJobs: 10, removeFailedJobs: 10 })`

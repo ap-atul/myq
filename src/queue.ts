@@ -11,7 +11,25 @@ type QueueOptions = {
   // how often (ms) to look for jobs whose worker died; a stalled job is
   // recovered within 1-2 intervals. 0 turns stalled job recovery off
   stallInterval: number;
+  // base delay (ms) before a failed job is retried; doubles on every attempt
+  // (1x, 2x, 4x, ...). 0 retries right away
+  backoff: number;
+  // how often (ms) to move delayed jobs whose time has come into waiting, so a
+  // delayed job / retry runs up to this much later than asked
+  delayedInterval: number;
+  // how many completed job ids to keep in the success list, oldest are
+  // removed first. their data is already deleted when they complete
+  removeCompletedJobs: number;
+  // how many failed jobs to keep (id in the failed list + data + attempt
+  // count), oldest are removed first
+  removeFailedJobs: number;
 };
+type PushOptions = {
+  delay?: number; // ms to wait before the job may run
+};
+
+// max delayed jobs moved to waiting per promoteDelayed call
+const PROMOTE_BATCH = 1000;
 
 // the main queue class holding jobs, and overall options
 // waiting = jobs first go into this list
@@ -39,19 +57,43 @@ export class Queue {
   // ids of jobs this process is working on right now, sent in each heartbeat
   private active = new Set<string>();
 
-  // heartbeat + stalled check timers, only started by process()
+  // delayed promotion, heartbeat + stalled check timers, only started by process()
   private timers: ReturnType<typeof setInterval>[] = [];
 
+  // one promise per worker loop, settles when the loop has stopped
+  private loops: Promise<void>[] = [];
+
+  // redis id of bclient's connection, so disconnect() can wake up its blmoves
+  private bclientId?: number;
+
+  // set once disconnect() is called, so calling it again waits on the same close
+  private closing?: Promise<void>;
+
   constructor(name: string, options: Partial<QueueOptions> = {}) {
-    // todo: connect redis
     this._name = name;
-    this.client = getClient();
-    this.bclient = getClient();
     this.options = {
       retryCount: 3,
       stallInterval: 5000,
+      backoff: 1000,
+      delayedInterval: 1000,
+      removeCompletedJobs: 1000,
+      removeFailedJobs: 5000,
       ...options,
     };
+    // check options before connecting, so a bad option doesn't leave
+    // connections open that keep the process alive
+    if (!(this.options.delayedInterval > 0))
+      throw new Error("myq: delayedInterval must be greater than 0");
+    for (const opt of ["removeCompletedJobs", "removeFailedJobs"] as const) {
+      const value = this.options[opt];
+      if (!Number.isInteger(value) || value < 0)
+        throw new Error(
+          `myq: ${opt} must be an integer >= 0 (jobs to keep), got ${value}`,
+        );
+    }
+
+    this.client = getClient();
+    this.bclient = getClient();
 
     this.scripts = loadScripts(this.client);
     // avoid an unhandled rejection if redis is down at startup; push() will surface it
@@ -83,11 +125,19 @@ export class Queue {
     }
   }
 
-  public async push(data: any) {
+  public async push(data: any, { delay = 0 }: PushOptions = {}) {
+    if (!Number.isFinite(delay) || delay < 0)
+      throw new Error(`myq: delay must be a positive number, got ${delay}`);
+
     const id = (await this._runScript(
       "addJob",
-      [this._getKey("jobid"), this._getKey("jobs"), this._getKey("waiting")],
-      [JSON.stringify(data)],
+      [
+        this._getKey("jobid"),
+        this._getKey("jobs"),
+        this._getKey("waiting"),
+        this._getKey("delayed"),
+      ],
+      [JSON.stringify(data), Math.floor(delay)],
     )) as string;
 
     const job = new Job(id, data);
@@ -159,9 +209,31 @@ export class Queue {
         this._getKey("jobs"),
         this._getKey("attempts"),
         this._getKey("stalling"),
+        this._getKey("delayed"),
       ],
-      [id, success ? "1" : "0", this.options.retryCount],
+      [
+        id,
+        success ? "1" : "0",
+        this.options.retryCount,
+        this.options.backoff,
+        this.cb ? "1" : "0", // don't take another job if we are shutting down
+        this.options.removeCompletedJobs,
+        this.options.removeFailedJobs,
+      ],
     )) as RawJob | null;
+  }
+
+  // put a job we took but never started back at the front of waiting
+  private async _requeue(id: string) {
+    await this._runScript(
+      "requeueJob",
+      [
+        this._getKey("running"),
+        this._getKey("waiting"),
+        this._getKey("stalling"),
+      ],
+      [id],
+    );
   }
 
   // tell the stalled check that our active jobs are still alive
@@ -181,19 +253,43 @@ export class Queue {
         this._getKey("stalling"),
         this._getKey("attempts"),
         this._getKey("stallCheck"),
+        this._getKey("delayed"),
+        this._getKey("jobs"),
       ],
-      [this.options.stallInterval, this.options.retryCount],
+      [
+        this.options.stallInterval,
+        this.options.retryCount,
+        this.options.backoff,
+        this.options.removeFailedJobs,
+      ],
     )) as number;
     if (recovered > 0)
       console.log(`myq: recovered ${recovered} stalled job(s)`);
   }
 
-  private _startStallTimers() {
-    const interval = this.options.stallInterval;
-    if (interval <= 0) return;
+  // move delayed jobs that are due into waiting; every worker runs this, the
+  // script is atomic so each job still moves once. loops while batches are full
+  private async _promoteDelayed() {
+    let moved: number;
+    do {
+      moved = (await this._runScript(
+        "promoteDelayed",
+        [this._getKey("delayed"), this._getKey("waiting")],
+        [PROMOTE_BATCH],
+      )) as number;
+    } while (moved === PROMOTE_BATCH && this.cb);
+  }
 
+  private _startTimers() {
     const run = (fn: () => Promise<void>, name: string) => () =>
       fn.call(this).catch((e) => console.log(`error: ${name}`, e));
+
+    const promote = run(this._promoteDelayed, "promote delayed");
+    this.timers.push(setInterval(promote, this.options.delayedInterval));
+    promote();
+
+    const interval = this.options.stallInterval;
+    if (interval <= 0) return;
     const heartbeat = run(this._heartbeat, "heartbeat");
     const check = run(this._checkStalled, "stalled check");
 
@@ -207,15 +303,25 @@ export class Queue {
     let next: RawJob | null = null;
     while (this.cb) {
       try {
-        const current = next ?? (await this._waitForJob());
+        const current: RawJob | null = next ?? (await this._waitForJob());
         next = null;
-        if (current && this.cb) next = await this._runJob(this.cb, current);
+        // null = disconnect() woke up our blmove
+        if (!current) continue;
+        // got a job just as disconnect() was called: don't start it
+        if (!this.cb) next = current;
+        else next = await this._runJob(this.cb, current);
       } catch (e) {
-        if (!this.cb) return; // disconnected while waiting
+        if (!this.cb) break; // disconnected while waiting
         console.log("error: worker loop", e);
         next = null;
         await new Promise((r) => setTimeout(r, 1000)); // simple backoff
       }
+    }
+
+    if (next) {
+      await this._requeue(next[0]).catch((e) =>
+        console.log("error: requeue job", next?.[0], e),
+      );
     }
   }
 
@@ -232,14 +338,43 @@ export class Queue {
       throw new Error("myq: process() already called for this queue");
 
     this.cb = fn;
-    this._startStallTimers();
-    for (let i = 0; i < concurrency; i++) this._loop();
+    // sent on bclient before any blmove, so it can't get stuck behind one
+    const id = await this.bclient.client("ID");
+    if (!this.cb) return; // disconnect() was called meanwhile
+    this.bclientId = id;
+    this._startTimers();
+    for (let i = 0; i < concurrency; i++) this.loops.push(this._loop());
   }
 
-  public async disconnect() {
-    this.cb = null; // stop the worker loop
+  // stops taking new jobs and waits for the running ones to finish before
+  // closing the connections. jobs that were taken but not started yet go back
+  // to waiting. a job that never finishes keeps disconnect() waiting forever
+  public disconnect() {
+    this.closing ??= this._close();
+    return this.closing;
+  }
+
+  private async _close() {
+    this.cb = null; // loops stop after their current job
+
+    // idle loops sit in blmove: wake them up with CLIENT UNBLOCK, which makes
+    // blmove return null without moving anything, so no job can get lost on
+    // the way. bclient runs its blmoves one at a time, so keep unblocking until
+    // every loop has stopped. heartbeats keep running so the stalled check
+    // won't take back a job that is still finishing
+    let stopped = false;
+    const loops = Promise.all(this.loops).then(() => (stopped = true));
+    while (!stopped) {
+      if (this.bclientId !== undefined)
+        await this.client.client("UNBLOCK", this.bclientId);
+      await Promise.race([loops, new Promise((r) => setTimeout(r, 50))]);
+    }
+
     this.timers.forEach(clearInterval);
     this.timers = [];
+    // let script loading finish first, so a timer that already started
+    // doesn't run into a closed connection
+    await this.scripts.catch(() => {});
     await this.client.quit();
     this.bclient.disconnect();
   }

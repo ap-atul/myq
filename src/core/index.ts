@@ -29,6 +29,12 @@ export const loadScripts = async (client: Redis): Promise<Scripts> => {
     }
   }
 
+  // .lua files are not compiled by tsc, the build script copies them here
+  if (!Object.keys(scripts).length)
+    throw new Error(
+      `myq: no .lua scripts found in ${__dirname}, run \`npm run build\``,
+    );
+
   await Promise.all(
     Object.values(scripts).map((lua) => client.script("LOAD", lua)),
   );

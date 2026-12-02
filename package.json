@@ -5,10 +5,11 @@
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
-    "dev": "tsc && node dist/index.js",
-    "worker": "tsc && node dist/worker.js",
-    "build": "tsc && cp ./src/core/*.lua ./dist/core/",
-    "benchmark": "tsc && node benchmark/run.js"
+    "dev": "npm run build && node dist/index.js",
+    "worker": "npm run build && node dist/worker.js",
+    "build": "rm -rf dist && tsc && cp ./src/core/*.lua ./dist/src/core/",
+    "benchmark": "npm run build && node benchmark/run.js",
+    "test": "node --import tsx --test \"tests/**/*.test.ts\""
   },
   "dependencies": {
     "esbuild": "^0.28.2",
