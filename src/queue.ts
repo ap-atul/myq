@@ -30,6 +30,18 @@ type QueueOptions = {
   // queue's connections. defaults to localhost:6379
   redis: RedisOptions;
 };
+type KeyName =
+  | "jobid"
+  | "jobs"
+  | "waiting"
+  | "delayed"
+  | "running"
+  | "success"
+  | "failed"
+  | "attempts"
+  | "stalling"
+  | "stallCheck"
+  | "errors";
 type PushOptions = {
   delay?: number; // ms to wait before the job may run
 };
@@ -60,6 +72,10 @@ export class Queue {
   // shas + sources of the lua scripts, read from disk
   private scripts: Promise<Scripts>;
 
+  // SCRIPT LOADs in flight after a NOSCRIPT, so a burst of calls that all hit
+  // NOSCRIPT (e.g. after a redis restart) loads each script once
+  private reloading = new Map<string, Promise<unknown>>();
+
   // ids of jobs this process is working on right now, sent in each heartbeat
   private active = new Set<string>();
 
@@ -76,6 +92,24 @@ export class Queue {
 
   // set once disconnect() is called, so calling it again waits on the same close
   private closing?: Promise<void>;
+
+  // everything below is built once in the constructor instead of on every
+  // call: on the hot path (push + one completeJob per job) the key strings,
+  // arrays and number -> string conversions were a good part of the cpu time
+  // and garbage per job
+
+  // redis key of each list / set / hash of this queue
+  private keys: Record<KeyName, string>;
+  // KEYS of the two scripts that run for every job: just the key prefix, the
+  // scripts build the key names from it (see addJob.lua)
+  private hotKeys: string[];
+  // options passed as script args on every job, as strings
+  private args: Record<
+    "retryCount" | "backoff" | "removeCompletedJobs" | "removeFailedJobs",
+    string
+  >;
+  // this.scripts once it has resolved, so script calls don't wait on it again
+  private loaded?: Scripts;
 
   constructor(name: string, options: Partial<QueueOptions> = {}) {
     this._name = name;
@@ -101,6 +135,30 @@ export class Queue {
         );
     }
 
+    const prefix = `${this.PREFIX}:${this._name}:`;
+    const key = (k: KeyName) => prefix + k;
+    this.keys = {
+      jobid: key("jobid"),
+      jobs: key("jobs"),
+      waiting: key("waiting"),
+      delayed: key("delayed"),
+      running: key("running"),
+      success: key("success"),
+      failed: key("failed"),
+      attempts: key("attempts"),
+      stalling: key("stalling"),
+      stallCheck: key("stallCheck"),
+      errors: key("errors"),
+    };
+    this.hotKeys = [prefix];
+    const o = this.options;
+    this.args = {
+      retryCount: String(o.retryCount),
+      backoff: String(o.backoff),
+      removeCompletedJobs: String(o.removeCompletedJobs),
+      removeFailedJobs: String(o.removeFailedJobs),
+    };
+
     const redis = this.options.redis;
     this.bclientName = `${redis.connectionName ?? "myq"}:blocking:${randomUUID()}`;
     this.client = getClient(redis);
@@ -110,36 +168,50 @@ export class Queue {
       c.on("error", (err) => console.log("REDIS-ERROR: ", err.message));
 
     this.scripts = loadScripts();
-    // avoid an unhandled rejection if the scripts are missing; push() will surface it
-    this.scripts.catch(() => {});
+    // load them into redis now, so the first EVALSHAs don't all get NOSCRIPT.
+    // these go out before any EVALSHA, since every script call waits on
+    // this.scripts first. nothing waits on the load itself: if it fails (redis
+    // down at startup) the NOSCRIPT path loads them later. also avoids an
+    // unhandled rejection if the files are missing; push() will surface that
+    this.scripts
+      .then(({ scripts }) =>
+        Promise.all(
+          Object.values(scripts).map((lua) => this.client.script("LOAD", lua)),
+        ),
+      )
+      .catch(() => {});
   }
 
   // error saved for a job that moved to failed, null if there is none
   public async getJobError(id: string) {
-    return this.client.hget(this._getKey("errors"), id);
+    return this.client.hget(this.keys.errors, id);
   }
 
-  private _getKey(key: string) {
-    return `${this.PREFIX}:${this._name}:${key}`;
-  }
 
-  // run a loaded script by its sha; if redis lost its script cache
-  // (restart, SCRIPT FLUSH) fall back to EVAL, which also re-caches it
+  // run a script by its sha; if redis doesn't have it (restart, SCRIPT FLUSH,
+  // or the load at startup failed) load it once and run it again
   private async _runScript(
     name: string,
     keys: string[],
     args: (string | number)[],
   ) {
-    const { shas, scripts } = await this.scripts;
+    const { shas, scripts } = this.loaded ?? (this.loaded = await this.scripts);
     const sha = shas[name];
-    if (!sha) throw new Error(`myq: unknown script ${name}`);
+    const lua = scripts[name];
+    if (!sha || !lua) throw new Error(`myq: unknown script ${name}`);
     try {
       return await this.client.evalsha(sha, keys.length, ...keys, ...args);
     } catch (e) {
       if (!(e instanceof Error) || !e.message.startsWith("NOSCRIPT")) throw e;
-      const lua = scripts[name];
-      if (!sha || !lua) throw new Error(`myq: unknown script ${name}`);
-      return this.client.eval(lua, keys.length, ...keys, ...args);
+      let load = this.reloading.get(name);
+      if (!load) {
+        load = this.client
+          .script("LOAD", lua)
+          .finally(() => this.reloading.delete(name));
+        this.reloading.set(name, load);
+      }
+      await load;
+      return this.client.evalsha(sha, keys.length, ...keys, ...args);
     }
   }
 
@@ -149,12 +221,7 @@ export class Queue {
 
     const id = (await this._runScript(
       "addJob",
-      [
-        this._getKey("jobid"),
-        this._getKey("jobs"),
-        this._getKey("waiting"),
-        this._getKey("delayed"),
-      ],
+      this.hotKeys,
       [JSON.stringify(data), Math.floor(delay)],
     )) as string;
 
@@ -163,14 +230,14 @@ export class Queue {
   }
 
   public async getJobById(id: string) {
-    return this.client.hget(this._getKey("jobs"), id);
+    return this.client.hget(this.keys.jobs, id);
   }
 
   // blocking path: only used when the waiting list is empty
   private async _waitForJob(): Promise<RawJob | null> {
     const id = await this.bclient.blmove(
-      this._getKey("waiting"),
-      this._getKey("running"),
+      this.keys.waiting,
+      this.keys.running,
       "RIGHT",
       "LEFT",
       0,
@@ -178,8 +245,8 @@ export class Queue {
     if (!id) return null;
 
     const [data, attempts] = await Promise.all([
-      this.client.hget(this._getKey("jobs"), id),
-      this.client.hget(this._getKey("attempts"), id),
+      this.client.hget(this.keys.jobs, id),
+      this.client.hget(this.keys.attempts, id),
     ]);
     return [id, data ?? "", attempts ?? "0"];
   }
@@ -222,25 +289,15 @@ export class Queue {
 
     return (await this._runScript(
       "completeJob",
-      [
-        this._getKey("running"),
-        this._getKey("waiting"),
-        this._getKey("success"),
-        this._getKey("failed"),
-        this._getKey("jobs"),
-        this._getKey("attempts"),
-        this._getKey("stalling"),
-        this._getKey("delayed"),
-        this._getKey("errors"),
-      ],
+      this.hotKeys,
       [
         id,
         error === null ? "1" : "0",
-        this.options.retryCount,
-        this.options.backoff,
+        this.args.retryCount,
+        this.args.backoff,
         this.cb ? "1" : "0", // don't take another job if we are shutting down
-        this.options.removeCompletedJobs,
-        this.options.removeFailedJobs,
+        this.args.removeCompletedJobs,
+        this.args.removeFailedJobs,
         error ?? "",
       ],
     )) as RawJob | null;
@@ -251,9 +308,9 @@ export class Queue {
     await this._runScript(
       "requeueJob",
       [
-        this._getKey("running"),
-        this._getKey("waiting"),
-        this._getKey("stalling"),
+        this.keys.running,
+        this.keys.waiting,
+        this.keys.stalling,
       ],
       [id],
     );
@@ -262,7 +319,7 @@ export class Queue {
   // tell the stalled check that our active jobs are still alive
   private async _heartbeat() {
     if (!this.active.size) return;
-    await this.client.srem(this._getKey("stalling"), ...this.active);
+    await this.client.srem(this.keys.stalling, ...this.active);
   }
 
   // recover jobs whose worker died; only one worker runs it per interval
@@ -270,15 +327,15 @@ export class Queue {
     const recovered = (await this._runScript(
       "checkStalled",
       [
-        this._getKey("running"),
-        this._getKey("waiting"),
-        this._getKey("failed"),
-        this._getKey("stalling"),
-        this._getKey("attempts"),
-        this._getKey("stallCheck"),
-        this._getKey("delayed"),
-        this._getKey("jobs"),
-        this._getKey("errors"),
+        this.keys.running,
+        this.keys.waiting,
+        this.keys.failed,
+        this.keys.stalling,
+        this.keys.attempts,
+        this.keys.stallCheck,
+        this.keys.delayed,
+        this.keys.jobs,
+        this.keys.errors,
       ],
       [
         this.options.stallInterval,
@@ -298,7 +355,7 @@ export class Queue {
     do {
       moved = (await this._runScript(
         "promoteDelayed",
-        [this._getKey("delayed"), this._getKey("waiting")],
+        [this.keys.delayed, this.keys.waiting],
         [PROMOTE_BATCH],
       )) as number;
     } while (moved === PROMOTE_BATCH && this.cb);

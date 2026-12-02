@@ -18,15 +18,19 @@ completeJob:
    worker is shutting down
 
 keys:
- 1. running: list of jobs being worked on
- 2. waiting: list of jobs waiting to run
- 3. success: list of succeeded jobs
- 4. failed: list of failed jobs
- 5. jobs: hashset of job id -> job data
- 6. attempts: hashset of job id -> failed attempt count
- 7. stalling: set of job ids on notice for the stalled job check
- 8. delayed: sorted set of job id -> time (ms) it may run
- 9. errors: hashset of job id -> error of a failed job
+ 1. prefix: the queue's key prefix (`myq:<name>:`); the keys used are built
+    from it instead of being passed one by one, since this runs for every
+    job and each extra arg costs encoding time. (redis wants every key in KEYS
+    mainly for redis cluster, which myq doesn't support anyway)
+    - running: list of jobs being worked on
+    - waiting: list of jobs waiting to run
+    - success: list of succeeded jobs
+    - failed: list of failed jobs
+    - jobs: hashset of job id -> job data
+    - attempts: hashset of job id -> failed attempt count
+    - stalling: set of job ids on notice for the stalled job check
+    - delayed: sorted set of job id -> time (ms) it may run
+    - errors: hashset of job id -> error of a failed job
 
 arguments:
  1. job id
@@ -43,14 +47,25 @@ returns:
  (nextData is "" if the job data is missing)
 ]]
 
+local prefix = KEYS[1]
+local running = prefix .. "running"
+local waiting = prefix .. "waiting"
+local success = prefix .. "success"
+local failed = prefix .. "failed"
+local jobs = prefix .. "jobs"
+local attempts = prefix .. "attempts"
+local stalling = prefix .. "stalling"
+local delayed = prefix .. "delayed"
+local errors = prefix .. "errors"
+
 -- keep the newest `keep` ids of a finished list; with deleteData the trimmed
 -- jobs' data and attempt count are deleted too (completed jobs have none left)
 local function trim(list, keep, deleteData)
   if deleteData then
     for _, old in ipairs(redis.call("lrange", list, keep, -1)) do
-      redis.call("hdel", KEYS[5], old)
-      redis.call("hdel", KEYS[6], old)
-      redis.call("hdel", KEYS[9], old)
+      redis.call("hdel", jobs, old)
+      redis.call("hdel", attempts, old)
+      redis.call("hdel", errors, old)
     end
   end
   -- ltrim 0 -1 would keep everything, so keep = 0 needs a del
@@ -58,38 +73,38 @@ local function trim(list, keep, deleteData)
 end
 
 local id = ARGV[1]
-local removed = redis.call("lrem", KEYS[1], 1, id)
-redis.call("srem", KEYS[7], id)
+local removed = redis.call("lrem", running, 1, id)
+redis.call("srem", stalling, id)
 
 if removed == 0 then
   -- recovered as stalled, someone else owns it now
 elseif ARGV[2] == "1" then
-  redis.call("lpush", KEYS[3], id)
-  redis.call("hdel", KEYS[5], id)
-  redis.call("hdel", KEYS[6], id)
-  trim(KEYS[3], tonumber(ARGV[6]), false)
+  redis.call("lpush", success, id)
+  redis.call("hdel", jobs, id)
+  redis.call("hdel", attempts, id)
+  trim(success, tonumber(ARGV[6]), false)
 else
-  local attempts = redis.call("hincrby", KEYS[6], id, 1)
-  local backoff = tonumber(ARGV[4]) * 2 ^ (attempts - 1)
-  if attempts > tonumber(ARGV[3]) then
-    redis.call("lpush", KEYS[4], id)
-    redis.call("hset", KEYS[9], id, ARGV[8])
-    trim(KEYS[4], tonumber(ARGV[7]), true)
+  local count = redis.call("hincrby", attempts, id, 1)
+  local backoff = tonumber(ARGV[4]) * 2 ^ (count - 1)
+  if count > tonumber(ARGV[3]) then
+    redis.call("lpush", failed, id)
+    redis.call("hset", errors, id, ARGV[8])
+    trim(failed, tonumber(ARGV[7]), true)
   elseif backoff > 0 then
     local t = redis.call("time")
     local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-    redis.call("zadd", KEYS[8], now + backoff, id)
+    redis.call("zadd", delayed, now + backoff, id)
   else
-    redis.call("lpush", KEYS[2], id)
+    redis.call("lpush", waiting, id)
   end
 end
 
 if ARGV[5] ~= "1" then return nil end
 
-local nextId = redis.call("lmove", KEYS[2], KEYS[1], "RIGHT", "LEFT")
+local nextId = redis.call("lmove", waiting, running, "RIGHT", "LEFT")
 if not nextId then return nil end
 
 -- hget gives false for a missing field, and false would cut the reply array short
-local data = redis.call("hget", KEYS[5], nextId) or ""
-local attempts = redis.call("hget", KEYS[6], nextId) or "0"
-return { nextId, data, attempts }
+local data = redis.call("hget", jobs, nextId) or ""
+local nextAttempts = redis.call("hget", attempts, nextId) or "0"
+return { nextId, data, nextAttempts }

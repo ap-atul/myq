@@ -13,9 +13,8 @@ export type Scripts = {
   scripts: Record<string, string>;
 };
 
-// reads the lua scripts from disk. they are not sent to redis here: the first
-// EVALSHA of each gets NOSCRIPT and falls back to EVAL, which caches it. so a
-// redis that is down at startup, restarts or flushes its scripts is all fine
+// reads the lua scripts from disk. Queue sends them to redis with SCRIPT LOAD
+// right after, and loads one again if redis ever answers NOSCRIPT
 export const loadScripts = async (): Promise<Scripts> => {
   const shas = {} as Record<string, string>;
   const scripts = {} as Record<string, string>;
