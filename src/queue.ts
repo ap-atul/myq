@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type { Redis } from "ioredis";
 import { loadScripts, type Scripts } from "./core";
 import { Job } from "./job";
-import { getClient } from "./redis";
+import { getClient, type RedisOptions } from "./redis";
 
-type JobCallback = (job: Job) => boolean | Promise<boolean>;
+// a job succeeds when the callback returns (or its promise resolves), whatever
+// it returns; it fails when it throws (or its promise rejects)
+type JobCallback = (job: Job) => unknown;
 // [id, json data, failed attempts] as read from redis
 type RawJob = [string, string, string];
 type QueueOptions = {
@@ -23,6 +26,9 @@ type QueueOptions = {
   // how many failed jobs to keep (id in the failed list + data + attempt
   // count), oldest are removed first
   removeFailedJobs: number;
+  // ioredis options (host, port, password, db, tls, ...) used for both of the
+  // queue's connections. defaults to localhost:6379
+  redis: RedisOptions;
 };
 type PushOptions = {
   delay?: number; // ms to wait before the job may run
@@ -51,7 +57,7 @@ export class Queue {
 
   private options: QueueOptions;
 
-  // shas + sources of the lua scripts, resolved once SCRIPT LOAD finishes
+  // shas + sources of the lua scripts, read from disk
   private scripts: Promise<Scripts>;
 
   // ids of jobs this process is working on right now, sent in each heartbeat
@@ -63,8 +69,10 @@ export class Queue {
   // one promise per worker loop, settles when the loop has stopped
   private loops: Promise<void>[] = [];
 
-  // redis id of bclient's connection, so disconnect() can wake up its blmoves
-  private bclientId?: number;
+  // connection name of bclient, so disconnect() can find it in CLIENT LIST and
+  // wake up its blmoves. a name instead of the connection id because the id
+  // changes on every reconnect, ioredis sets the name again each time
+  private bclientName: string;
 
   // set once disconnect() is called, so calling it again waits on the same close
   private closing?: Promise<void>;
@@ -78,6 +86,7 @@ export class Queue {
       delayedInterval: 1000,
       removeCompletedJobs: 1000,
       removeFailedJobs: 5000,
+      redis: {},
       ...options,
     };
     // check options before connecting, so a bad option doesn't leave
@@ -92,13 +101,22 @@ export class Queue {
         );
     }
 
-    this.client = getClient();
-    this.bclient = getClient();
+    const redis = this.options.redis;
+    this.bclientName = `${redis.connectionName ?? "myq"}:blocking:${randomUUID()}`;
+    this.client = getClient(redis);
+    this.bclient = getClient({ ...redis, connectionName: this.bclientName });
+    // ioredis reconnects on its own; without a listener it prints its own warning
+    for (const c of [this.client, this.bclient])
+      c.on("error", (err) => console.log("REDIS-ERROR: ", err.message));
 
-    this.scripts = loadScripts(this.client);
-    // avoid an unhandled rejection if redis is down at startup; push() will surface it
+    this.scripts = loadScripts();
+    // avoid an unhandled rejection if the scripts are missing; push() will surface it
     this.scripts.catch(() => {});
-    this.client.on("error", (err) => console.log("REDIS-ERROR: ", err));
+  }
+
+  // error saved for a job that moved to failed, null if there is none
+  public async getJobError(id: string) {
+    return this.client.hget(this._getKey("errors"), id);
   }
 
   private _getKey(key: string) {
@@ -186,16 +204,19 @@ export class Queue {
     data: string,
     attempts: string,
   ): Promise<RawJob | null> {
-    let success = false;
+    // null = the job succeeded
+    let error: string | null = null;
     if (!data) {
-      console.log("error: job data missing for id", id);
+      error = `myq: job data missing for id ${id}`;
+      console.log("error:", error);
     } else {
-      const job = new Job(id, JSON.parse(data));
-      job.attempts = Number(attempts);
       try {
-        success = await cb(job);
+        const job = new Job(id, JSON.parse(data));
+        job.attempts = Number(attempts);
+        await cb(job);
       } catch (e) {
-        console.log("error: job failed", e);
+        error = e instanceof Error ? (e.stack ?? e.message) : String(e);
+        console.log("error: job failed", id, e);
       }
     }
 
@@ -210,15 +231,17 @@ export class Queue {
         this._getKey("attempts"),
         this._getKey("stalling"),
         this._getKey("delayed"),
+        this._getKey("errors"),
       ],
       [
         id,
-        success ? "1" : "0",
+        error === null ? "1" : "0",
         this.options.retryCount,
         this.options.backoff,
         this.cb ? "1" : "0", // don't take another job if we are shutting down
         this.options.removeCompletedJobs,
         this.options.removeFailedJobs,
+        error ?? "",
       ],
     )) as RawJob | null;
   }
@@ -255,6 +278,7 @@ export class Queue {
         this._getKey("stallCheck"),
         this._getKey("delayed"),
         this._getKey("jobs"),
+        this._getKey("errors"),
       ],
       [
         this.options.stallInterval,
@@ -338,10 +362,6 @@ export class Queue {
       throw new Error("myq: process() already called for this queue");
 
     this.cb = fn;
-    // sent on bclient before any blmove, so it can't get stuck behind one
-    const id = await this.bclient.client("ID");
-    if (!this.cb) return; // disconnect() was called meanwhile
-    this.bclientId = id;
     this._startTimers();
     for (let i = 0; i < concurrency; i++) this.loops.push(this._loop());
   }
@@ -352,6 +372,16 @@ export class Queue {
   public disconnect() {
     this.closing ??= this._close();
     return this.closing;
+  }
+
+  // wake up bclient's blmove, found by its name since its id changes on reconnect
+  private async _unblockWorkers() {
+    const list = (await this.client.client("LIST")) as string;
+    for (const line of list.split("\n")) {
+      if (line.match(/(?:^| )name=(\S*)/)?.[1] !== this.bclientName) continue;
+      const id = line.match(/^id=(\d+)/)?.[1];
+      if (id) await this.client.client("UNBLOCK", id);
+    }
   }
 
   private async _close() {
@@ -365,8 +395,14 @@ export class Queue {
     let stopped = false;
     const loops = Promise.all(this.loops).then(() => (stopped = true));
     while (!stopped) {
-      if (this.bclientId !== undefined)
-        await this.client.client("UNBLOCK", this.bclientId);
+      try {
+        await this._unblockWorkers();
+      } catch (e) {
+        // CLIENT is disabled on this server, or redis is down: drop the
+        // blocking connection instead, which fails the pending blmoves
+        console.log("error: unblock workers, closing the connection", e);
+        this.bclient.disconnect();
+      }
       await Promise.race([loops, new Promise((r) => setTimeout(r, 50))]);
     }
 

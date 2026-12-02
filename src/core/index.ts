@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type Redis from "ioredis";
 
 const sha1 = (content: string) => {
   const hash = createHash("sha1");
@@ -14,7 +13,10 @@ export type Scripts = {
   scripts: Record<string, string>;
 };
 
-export const loadScripts = async (client: Redis): Promise<Scripts> => {
+// reads the lua scripts from disk. they are not sent to redis here: the first
+// EVALSHA of each gets NOSCRIPT and falls back to EVAL, which caches it. so a
+// redis that is down at startup, restarts or flushes its scripts is all fine
+export const loadScripts = async (): Promise<Scripts> => {
   const shas = {} as Record<string, string>;
   const scripts = {} as Record<string, string>;
 
@@ -34,10 +36,6 @@ export const loadScripts = async (client: Redis): Promise<Scripts> => {
     throw new Error(
       `myq: no .lua scripts found in ${__dirname}, run \`npm run build\``,
     );
-
-  await Promise.all(
-    Object.values(scripts).map((lua) => client.script("LOAD", lua)),
-  );
 
   console.log("myq: all scripts are loaded");
   return { shas, scripts };

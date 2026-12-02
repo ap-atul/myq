@@ -9,6 +9,8 @@ completeJob:
    waiting if backoff is 0), or moves it to failed once retries are used up;
    the failed list is trimmed to the newest `keep failed` ids, and the jobs
    trimmed off lose their data and attempt count
+ - the error is only saved when the job moves to failed (not on retries), and
+   removed with the rest of the job when it is trimmed off
  - if the job is no longer in running, the stalled check already took it back
    from this worker (it was too slow to heartbeat), so it is left alone
  - then takes the next waiting job (non-blocking), so a busy worker needs one
@@ -24,6 +26,7 @@ keys:
  6. attempts: hashset of job id -> failed attempt count
  7. stalling: set of job ids on notice for the stalled job check
  8. delayed: sorted set of job id -> time (ms) it may run
+ 9. errors: hashset of job id -> error of a failed job
 
 arguments:
  1. job id
@@ -33,6 +36,7 @@ arguments:
  5. "1" to take the next waiting job, "0" to not (worker is shutting down)
  6. keep completed: how many ids to keep in the success list
  7. keep failed: how many ids to keep in the failed list (with their data)
+ 8. error message + stack if the job failed
 
 returns:
  { nextId, nextData, nextAttempts } or nil when the waiting list is empty
@@ -46,6 +50,7 @@ local function trim(list, keep, deleteData)
     for _, old in ipairs(redis.call("lrange", list, keep, -1)) do
       redis.call("hdel", KEYS[5], old)
       redis.call("hdel", KEYS[6], old)
+      redis.call("hdel", KEYS[9], old)
     end
   end
   -- ltrim 0 -1 would keep everything, so keep = 0 needs a del
@@ -68,6 +73,7 @@ else
   local backoff = tonumber(ARGV[4]) * 2 ^ (attempts - 1)
   if attempts > tonumber(ARGV[3]) then
     redis.call("lpush", KEYS[4], id)
+    redis.call("hset", KEYS[9], id, ARGV[8])
     trim(KEYS[4], tonumber(ARGV[7]), true)
   elseif backoff > 0 then
     local t = redis.call("time")

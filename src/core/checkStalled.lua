@@ -8,7 +8,8 @@ checkStalled:
    attempt, retried with the same exponential backoff as completeJob, or
    moved to failed once retries are used up; the failed list is then
    trimmed to the newest `keep failed` ids, and the jobs trimmed off lose
-   their data and attempt count
+   their data and attempt count. a job moved to failed gets an error saying
+   it stalled
  - then puts every job currently in running on notice for the next check
 
 keys:
@@ -20,6 +21,7 @@ keys:
  6. stallCheck: lock key so only one worker runs the check per interval
  7. delayed: sorted set of job id -> time (ms) it may run
  8. jobs: hashset of job id -> job data
+ 9. errors: hashset of job id -> error of a failed job
 
 arguments:
  1. stall interval in ms
@@ -46,6 +48,7 @@ for _, id in ipairs(stalled) do
     local backoff = tonumber(ARGV[3]) * 2 ^ (attempts - 1)
     if attempts > tonumber(ARGV[2]) then
       redis.call("lpush", KEYS[3], id)
+      redis.call("hset", KEYS[9], id, "myq: job stalled (its worker stopped responding) and has no retries left")
       failed = failed + 1
     elseif backoff > 0 then
       redis.call("zadd", KEYS[7], now + backoff, id)
@@ -61,6 +64,7 @@ if failed > 0 then
   for _, old in ipairs(redis.call("lrange", KEYS[3], keep, -1)) do
     redis.call("hdel", KEYS[8], old)
     redis.call("hdel", KEYS[5], old)
+    redis.call("hdel", KEYS[9], old)
   end
   -- ltrim 0 -1 would keep everything, so keep = 0 needs a del
   if keep > 0 then redis.call("ltrim", KEYS[3], 0, keep - 1) else redis.call("del", KEYS[3]) end

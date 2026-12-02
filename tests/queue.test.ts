@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, afterEach, describe, test } from "node:test";
+import Redis from "ioredis";
 import type { Job } from "../src/job";
 import type { Queue } from "../src/queue";
 import {
@@ -127,7 +128,7 @@ describe("process", () => {
     const job = await queue.push({});
     await queue.process((j) => {
       attempts.push(j.attempts);
-      return false;
+      throw new Error("nope");
     });
 
     await waitFor(
@@ -157,6 +158,8 @@ describe("process", () => {
       "job in success after retry",
     );
     assert.equal(runs, 2);
+    // errors are only saved for jobs that end up in failed
+    assert.equal(await redis.hlen(key(name, "errors")), 0);
   });
 
   test("waits the backoff before retrying", async () => {
@@ -165,7 +168,7 @@ describe("process", () => {
     await queue.push({});
     await queue.process(() => {
       times.push(Date.now());
-      return times.length > 1;
+      if (times.length === 1) throw new Error("first try fails");
     });
 
     await waitFor(
@@ -425,7 +428,9 @@ describe("removeCompletedJobs / removeFailedJobs", () => {
   test("keeps only the newest failed jobs, with their data", async () => {
     const { queue, name } = newQueue({ retryCount: 1, removeFailedJobs: 2 });
     for (const n of range(4)) await queue.push({ n });
-    await queue.process(() => false);
+    await queue.process(() => {
+      throw new Error("nope");
+    });
 
     await waitFor(
       async () =>
@@ -448,6 +453,10 @@ describe("removeCompletedJobs / removeFailedJobs", () => {
       (await redis.hkeys(key(name, "attempts"))).sort(),
       ["3", "4"],
     );
+    assert.deepEqual((await redis.hkeys(key(name, "errors"))).sort(), [
+      "3",
+      "4",
+    ]);
     assert.equal(await redis.hget(key(name, "jobs"), "1"), null);
   });
 
@@ -457,7 +466,7 @@ describe("removeCompletedJobs / removeFailedJobs", () => {
     for (const n of range(3)) await queue.push({ n });
     await queue.process(() => {
       ran++;
-      return false;
+      throw new Error("nope");
     });
 
     await waitFor(() => ran === 3, 3000, "3 jobs to run");
@@ -465,6 +474,7 @@ describe("removeCompletedJobs / removeFailedJobs", () => {
     assert.equal(await redis.exists(key(name, "failed")), 0);
     assert.equal(await redis.hlen(key(name, "jobs")), 0);
     assert.equal(await redis.hlen(key(name, "attempts")), 0);
+    assert.equal(await redis.hlen(key(name, "errors")), 0);
   });
 
   test("trims failed jobs from the stalled check too", async () => {
@@ -493,6 +503,11 @@ describe("removeCompletedJobs / removeFailedJobs", () => {
     assert.equal(await redis.llen(key(name, "failed")), 1);
     assert.equal(await redis.hlen(key(name, "jobs")), 1);
     assert.equal(await redis.hlen(key(name, "attempts")), 1);
+    const [id] = await redis.lrange(key(name, "failed"), 0, -1);
+    assert.match(
+      (await redis.hget(key(name, "errors"), id!)) ?? "",
+      /stalled/,
+    );
   });
 
   test("rejects a negative or non-integer count", () => {
@@ -515,5 +530,198 @@ describe("options", () => {
       () => makeQueue(uniqueName(), { delayedInterval: 0 }),
       /delayedInterval/,
     );
+  });
+});
+
+describe("job result", () => {
+  const drained = (name: string) => async () =>
+    (await redis.llen(key(name, "waiting"))) === 0 &&
+    (await redis.llen(key(name, "running"))) === 0 &&
+    (await redis.zcard(key(name, "delayed"))) === 0;
+
+  test("returning nothing counts as success", async () => {
+    const { queue, name } = newQueue();
+    await queue.push({});
+    await queue.process(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    await waitFor(
+      async () => (await redis.llen(key(name, "success"))) === 1,
+      3000,
+      "job in success",
+    );
+  });
+
+  test("returning false still counts as success, only throwing fails", async () => {
+    const { queue, name } = newQueue();
+    await queue.push({});
+    await queue.process(() => false);
+
+    await waitFor(
+      async () => (await redis.llen(key(name, "success"))) === 1,
+      3000,
+      "job in success",
+    );
+    assert.equal(await redis.llen(key(name, "failed")), 0);
+  });
+
+  test("saves the error of a job that ends up in failed", async () => {
+    const { queue, name } = newQueue({ retryCount: 1 });
+    const job = await queue.push({});
+    await queue.process(() => {
+      throw new Error("smtp is down");
+    });
+
+    await waitFor(drained(name), 3000, "job to fail");
+    const error = await queue.getJobError(job.id);
+    assert.match(error ?? "", /^Error: smtp is down\n\s+at /);
+  });
+
+  test("saves non-Error throws as text", async () => {
+    const { queue, name } = newQueue({ retryCount: 0 });
+    const job = await queue.push({});
+    await queue.process(() => {
+      throw "plain string";
+    });
+
+    await waitFor(drained(name), 3000, "job to fail");
+    assert.equal(await queue.getJobError(job.id), "plain string");
+  });
+
+  test("a job with broken data fails instead of getting stuck", async () => {
+    const { queue, name } = newQueue({ retryCount: 0 });
+    const job = await queue.push({});
+    await redis.hset(key(name, "jobs"), job.id, "{not json");
+    let ran = false;
+    await queue.process(() => {
+      ran = true;
+    });
+
+    await waitFor(drained(name), 3000, "job to fail");
+    assert.equal(ran, false);
+    assert.deepEqual(await redis.lrange(key(name, "failed"), 0, -1), [job.id]);
+    assert.match((await queue.getJobError(job.id)) ?? "", /SyntaxError/);
+  });
+
+  test("a successful job has no error", async () => {
+    const { queue, name } = newQueue();
+    const job = await queue.push({});
+    await queue.process(() => {});
+
+    await waitFor(
+      async () => (await redis.llen(key(name, "success"))) === 1,
+      3000,
+      "job in success",
+    );
+    assert.equal(await queue.getJobError(job.id), null);
+  });
+});
+
+describe("redis options", () => {
+  test("connects with the given options", async () => {
+    const name = uniqueName();
+    const db1 = new Redis({ db: 1 });
+    const queue = makeQueue(name, { redis: { db: 1 } });
+    try {
+      await queue.push({ n: 1 });
+      assert.equal(await db1.llen(key(name, "waiting")), 1);
+      assert.equal(await redis.exists(key(name, "waiting")), 0);
+
+      await queue.process(() => {});
+      await waitFor(
+        async () => (await db1.llen(key(name, "success"))) === 1,
+        3000,
+        "job in success on db 1",
+      );
+    } finally {
+      await queue.disconnect();
+      const keys = await db1.keys(`myq:${name}:*`);
+      if (keys.length) await db1.del(...keys);
+      await db1.quit();
+    }
+  });
+});
+
+describe("reconnect", () => {
+  // closes every connection whose name starts with prefix, like a network blip
+  const dropConnections = async (prefix: string) => {
+    const list = (await redis.client("LIST")) as string;
+    let dropped = 0;
+    for (const line of list.split("\n")) {
+      const name = line.match(/(?:^| )name=(\S*)/)?.[1];
+      const id = line.match(/^id=(\d+)/)?.[1];
+      if (id && name?.startsWith(prefix)) {
+        await redis.client("KILL", "ID", id);
+        dropped++;
+      }
+    }
+    return dropped;
+  };
+
+  // a worker blocked on blmove again, on its new connection
+  const workerIsWaiting = (prefix: string) => async () => {
+    const list = (await redis.client("LIST")) as string;
+    return list
+      .split("\n")
+      .some(
+        (line) =>
+          line.includes(` name=${prefix}:blocking:`) &&
+          line.includes(" cmd=blmove"),
+      );
+  };
+
+  const newNamedQueue = () => {
+    const connectionName = uniqueName();
+    const q = newQueue({ redis: { connectionName } });
+    return { ...q, connectionName };
+  };
+
+  test("keeps running jobs after its connections drop", async () => {
+    const { queue, name, connectionName } = newNamedQueue();
+    await queue.process(() => {});
+    await waitFor(workerIsWaiting(connectionName), 3000, "worker to wait");
+
+    assert.equal(await dropConnections(connectionName), 2);
+    await queue.push({ n: 1 });
+    await queue.push({ n: 2 });
+
+    await waitFor(
+      async () => (await redis.llen(key(name, "success"))) === 2,
+      5000,
+      "jobs in success after reconnect",
+    );
+  });
+
+  test("records a job that was running while the connections dropped", async () => {
+    const { queue, name, connectionName } = newNamedQueue();
+    let started = false;
+    await queue.push({});
+    await queue.process(async () => {
+      started = true;
+      await new Promise((r) => setTimeout(r, 200));
+    });
+
+    await waitFor(() => started, 3000, "job to start");
+    await dropConnections(connectionName);
+    await waitFor(
+      async () => (await redis.llen(key(name, "success"))) === 1,
+      5000,
+      "job in success after reconnect",
+    );
+    assert.equal(await redis.llen(key(name, "running")), 0);
+  });
+
+  test("disconnect still returns quickly after a reconnect", async () => {
+    const { queue, connectionName } = newNamedQueue();
+    await queue.process(() => {}, 3);
+    await waitFor(workerIsWaiting(connectionName), 3000, "worker to wait");
+
+    await dropConnections(connectionName);
+    await waitFor(workerIsWaiting(connectionName), 5000, "worker to wait again");
+
+    const start = Date.now();
+    await queue.disconnect();
+    assert.ok(Date.now() - start < 1000, `took ${Date.now() - start}ms`);
   });
 });

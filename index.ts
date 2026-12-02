@@ -4,6 +4,7 @@ const run = async () => {
   const queue = new Queue("mail", {
     removeCompletedJobs: 10, // keep the last 10 completed job ids
     removeFailedJobs: 10, // keep the last 10 failed jobs, with their data
+    redis: { host: "localhost", port: 6379 }, // any ioredis options
   });
   try {
     await queue.push({ to: "user@example.com" });
